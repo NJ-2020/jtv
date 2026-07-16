@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Jamali TV</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <!-- Header -->
+  <header>
+    <div class="logo">Jamali TV</div>
+    <div class="search-box">
+      <input type="text" id="searchInput" placeholder="Search...">
+      <button id="searchBtn">Search</button>
+    </div>
+  </header>
+
+  <!-- Player (hidden by default) -->
+  <div id="playerSection" class="hidden">
+    <button id="backBtn" class="back-btn">← Back</button>
+    <div class="player-wrap">
+      <div class="video-container">
+        <video id="videoEl" controls autoplay></video>
+      </div>
+      <div id="videoTitle" class="video-title"></div>
+      <div id="statusMsg" class="status-msg hidden"></div>
+      <div id="qualitySelector" class="quality-row"></div>
+    </div>
+  </div>
+
+  <!-- Search Results -->
+  <div id="resultsSection">
+    <div id="results" class="results-grid"></div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
