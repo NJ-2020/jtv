@@ -3,7 +3,8 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
-const { descrambleFormats } = require('./ndescramble');
+const { descrambleFormats, getWatchPageFormats, decipherFormats } = require('./ndescramble');
+const pot = require('./pot');
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 
 // ---- HTTP proxy support ----
@@ -39,11 +40,12 @@ function makeProxyAgent(targetHost) {
 
 const UA_BROWSER = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36';
 const UA_IOS = 'com.google.ios.youtube/20.29.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)';
+const UA_WEB = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36';
 
-function postYT(apiPath, body) {
+function postYT(apiPath, body, extraHeaders) {
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(body);
-    const baseHeaders = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data), 'User-Agent': UA_IOS };
+    const baseHeaders = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data), 'User-Agent': UA_IOS, ...(extraHeaders || {}) };
     const doRequest = (agent) => {
       const req = https.request({
         hostname: 'www.youtube.com', path: apiPath, method: 'POST',
@@ -79,6 +81,24 @@ const PLAYER_CLIENTS = [
     client: { hl: 'en', gl: 'US', clientName: 'WEB', clientVersion: '2.20260606.02.00' } }
 ];
 
+// WEB client with PO token - bypasses the 23MB throttle by returning URLs
+// with a valid `pot` param. Requires bgutil-ytdlp-pot-provider running.
+async function playerWithPot(videoId) {
+  const session = await pot.getSession();
+  if (!session) return null;
+  try {
+    const client = { hl: 'en', gl: 'US', clientName: 'WEB', clientVersion: '2.20260715.04.00', visitorData: session.visitorData };
+    const r = await postYT('/youtubei/v1/player?prettyPrint=false', {
+      videoId,
+      context: { client, serviceIntegrityDimensions: { poToken: session.poToken } },
+      playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } },
+      contentCheckOk: true, racyCheckOk: true
+    }, { 'User-Agent': UA_WEB, 'Origin': 'https://www.youtube.com', 'Referer': 'https://www.youtube.com/' });
+    if (isUsable(r)) return r;
+  } catch (e) {}
+  return null;
+}
+
 function getVisitorData(client) {
   return postYT('/youtubei/v1/visitor?prettyPrint=false', { context: { client } })
     .then(r => r?.responseContext?.visitorData || r?.visitorData || null)
@@ -96,6 +116,11 @@ function isUsable(r) {
 
 async function player(videoId) {
   const tried = [];
+  // Try WEB+POT first (unthrottled URLs) when bgutil is available
+  const potR = await playerWithPot(videoId);
+  if (potR) { tried.push({ client: 'WEB_POT', status: potR?.playabilityStatus?.status, usable: true }); return { r: potR, tried }; }
+  tried.push({ client: 'WEB_POT', status: 'SKIP', usable: false });
+  // Fall back to IOS/ANDROID (throttled after ~23MB)
   for (const entry of PLAYER_CLIENTS) {
     const note = { client: entry.name, status: null, usable: false };
     try {
@@ -132,6 +157,7 @@ function parseSearch(r) {
 }
 
 async function parsePlayer(r) {
+  const videoId = r?.videoDetails?.videoId;
   const fmts = [...(r?.streamingData?.formats || []), ...(r?.streamingData?.adaptiveFormats || [])].filter(f => f.url);
   const videos = fmts.filter(f => f.mimeType?.startsWith('video/') && f.width).sort((a, b) => (b.height || 0) - (a.height || 0)).map(f => ({
     itag: f.itag, url: f.url, quality: f.qualityLabel || '', height: f.height, fps: f.fps, mimeType: f.mimeType,
@@ -141,7 +167,61 @@ async function parsePlayer(r) {
     itag: f.itag, url: f.url, quality: f.audioQuality || '', bitrate: f.bitrate, mimeType: f.mimeType,
     initRange: f.initRange || null, indexRange: f.indexRange || null, contentLength: f.contentLength || 0
   }));
-  await descrambleFormats(r?.videoDetails?.videoId, videos, audios);
+  // Legacy n-descramble for IOS urls (injects n where missing). Acts as the
+  // fallback for any itag we cannot upgrade below.
+  await descrambleFormats(videoId, videos, audios);
+  // PRIMARY source: decipher the watch page's signatureCipher URLs. These
+  // carry a valid signature AND a descrambled n param, which together bypass
+  // the ~23MB-per-IP throttle that the IOS-only URLs hit. For each IOS itag,
+  // if a matching watch-page format (same itag) has a signatureCipher, run
+  // the 3-stage decipher + n descramble and OVERWRITE the url. The init/index
+  // ranges stay from the IOS format (they describe the same media bytes).
+  // Failures are swallowed so we fall back to the IOS url above.
+  if (videoId) {
+    try {
+      const wp = await getWatchPageFormats(videoId);
+      const wpFmts = wp && [...(wp.formats || []), ...(wp.adaptiveFormats || [])];
+      if (wpFmts && wpFmts.length) {
+        // Shallow-clone each watch-page format that has a signatureCipher so
+        // the cached snapshot is never mutated by decipherFormats (which sets
+        // .url on each item). Cloning the full object also preserves the
+        // metadata needed to append a muxed itag 18 below.
+        const byItag = new Map();
+        for (const wf of wpFmts) {
+          if (wf && wf.itag && wf.signatureCipher && !byItag.has(wf.itag)) {
+            byItag.set(wf.itag, Object.assign({}, wf));
+          }
+        }
+        if (byItag.size) {
+          await decipherFormats(videoId, Array.from(byItag.values()));
+          for (const v of videos) {
+            const d = byItag.get(v.itag);
+            if (d && d.url) v.url = d.url;
+          }
+          for (const a of audios) {
+            const d = byItag.get(a.itag);
+            if (d && d.url) a.url = d.url;
+          }
+          // Muxed itag 18 (video+audio in one stream) straight from the watch
+          // page for clients that cannot play separate tracks. IOS does not
+          // expose itag 18, so append it when the decipher produced a URL and
+          // it is not already in the list.
+          const d18 = byItag.get(18);
+          if (d18 && d18.url && !videos.some(v => v.itag === 18) && !audios.some(a => a.itag === 18)) {
+            videos.push({
+              itag: 18, url: d18.url,
+              quality: d18.qualityLabel || '360p', height: d18.height || 360, fps: d18.fps || 30,
+              mimeType: d18.mimeType || 'video/mp4',
+              initRange: d18.initRange || null, indexRange: d18.indexRange || null,
+              contentLength: d18.contentLength || 0
+            });
+          }
+        }
+      }
+    } catch (e) {
+      if (process.env.DEBUG) console.error('parsePlayer decipher upgrade failed:', e.message);
+    }
+  }
   return { title: r?.videoDetails?.title || '', duration: Number(r?.videoDetails?.lengthSeconds || 0), videos, audios };
 }
 

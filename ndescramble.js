@@ -119,10 +119,12 @@ function findTransformProp(src) {
   return m ? m[1] : null;
 }
 
-// Evaluate base.js and return a function (fullUrl) => descrambledN | null.
-function compileTransform(baseJsSource) {
-  const prop = findTransformProp(baseJsSource);
-  if (!prop) throw new Error('n-transform invocation (new g.X(x,!0)).get("n") not found');
+// Minimal, side-effect-free browser environment so base.js top-level code
+// (feature detection, trusted-types probing, etc.) runs without throwing.
+// The n-transform and the signature pipeline are pure string manipulation
+// and do not depend on any of these stubs. Shared by compileTransform and
+// compileDecipher so base.js only has to be understood in one place.
+function createBaseJsSandbox() {
   const sandbox = {};
   sandbox.self = sandbox;
   sandbox.globalThis = sandbox;
@@ -137,7 +139,7 @@ function compileTransform(baseJsSource) {
   sandbox.clearInterval = () => {};
   // Additional safe stubs so newer base.js top-level feature detection /
   // telemetry probes do not throw and abort the transform. All are no-ops or
-  // return inert values; the n-transform itself needs none of them.
+  // return inert values; the transforms themselves need none of them.
   sandbox.fetch = () => Promise.resolve(makeUniversalStub());
   sandbox.queueMicrotask = typeof queueMicrotask === 'function' ? queueMicrotask : (fn) => Promise.resolve().then(fn);
   sandbox.requestAnimationFrame = sandbox.setTimeout;
@@ -153,7 +155,14 @@ function compileTransform(baseJsSource) {
   sandbox.TextDecoder = typeof TextDecoder !== 'undefined' ? TextDecoder : function () { return makeUniversalStub(); };
   sandbox.URL = typeof URL !== 'undefined' ? URL : function () { return makeUniversalStub(); };
   sandbox.URLSearchParams = typeof URLSearchParams !== 'undefined' ? URLSearchParams : function () { return makeUniversalStub(); };
+  return sandbox;
+}
 
+// Evaluate base.js and return a function (fullUrl) => descrambledN | null.
+function compileTransform(baseJsSource) {
+  const prop = findTransformProp(baseJsSource);
+  if (!prop) throw new Error('n-transform invocation (new g.X(x,!0)).get("n") not found');
+  const sandbox = createBaseJsSandbox();
   const ctx = vm.createContext(sandbox);
   vm.runInContext(baseJsSource, ctx, { timeout: 20000, filename: 'base.js' });
 
@@ -177,6 +186,147 @@ function compileTransform(baseJsSource) {
   };
 }
 
+// ---- signature decipher pipeline (ported from tools/crack_sig.js) ----
+//
+// signatureCipher = "s=ENC_SIG&sp=sig&url=ENCODED_URL". The 3-stage pipeline
+// (fnB -> fnA -> fnC) turns `s` into a valid URL-encoded signature. The
+// function names ROTATE per base.js build, so we discover them at runtime by
+// finding the function whose body contains `set("alr","yes")` + the
+// `new g.<CLS>(v1,!0)` URL wrapper + the fnB/fnA/fnC call chain. This is the
+// EXACT discovery logic proven by tools/crack_sig.js.
+function findSigPipeline(src) {
+  const setRe = /set\("alr","yes"\)/g;
+  let m;
+  while ((m = setRe.exec(src)) !== null) {
+    const upto = src.slice(0, m.index);
+    const fdecl = upto.lastIndexOf('=function(');
+    if (fdecl < 0) continue;
+    let nameStart = fdecl - 1;
+    while (nameStart >= 0 && /[A-Za-z0-9_$]/.test(src[nameStart])) nameStart--;
+    nameStart++;
+    if (nameStart === fdecl) continue;
+    const name = src.slice(nameStart, fdecl);
+
+    // params
+    const parenOpen = fdecl + '=function('.length;
+    let pdepth = 1, i = parenOpen;
+    while (i < src.length && pdepth > 0) { if (src[i] === '(') pdepth++; else if (src[i] === ')') pdepth--; i++; }
+    const params = src.slice(parenOpen, i - 1);
+    const paramList = params.split(',').map(s => s.trim());
+    if (paramList.length !== 3) continue;
+    const v1 = paramList[0].split('=')[0].trim();
+    const v2 = paramList[1].split('=')[0].trim();
+    const v3 = paramList[2].split('=')[0].trim();
+
+    const bodyStart = src.indexOf('{', i);
+    if (bodyStart < 0) continue;
+    let bd = 1, j = bodyStart + 1;
+    while (j < src.length && bd > 0) { if (src[j] === '{') bd++; else if (src[j] === '}') bd--; j++; }
+    const bodyEnd = j;
+    const body = src.slice(bodyStart, bodyEnd);
+
+    // must construct g.CLS(v1,!0) and conditionally transform v3
+    const newRe = new RegExp('new\\s+g\\.([A-Za-z0-9_$]+)\\(' + v1 + ',!0\\)');
+    const nm = newRe.exec(body);
+    if (!nm) continue;
+    const urlClass = nm[1];
+
+    // Find v3&&(v3=FN_A(N1,N2,FN_B(N3,N4,v3)),...FN_C(N5,N6,v3)...)
+    // NOTE: the &&(...) block continues with more code AFTER FN_A closes,
+    // so we only match through FN_A's closing paren (NOT the && grouping paren).
+    const chainRe = new RegExp(
+      v3 + '\\s*&&\\s*\\(\\s*' + v3 + '\\s*=\\s*([A-Za-z0-9_$]+)\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*([A-Za-z0-9_$]+)\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*' + v3 + '\\s*\\)\\s*\\)'
+    );
+    const cm = chainRe.exec(body);
+    if (!cm) continue;
+    const fnA = cm[1], nA1 = +cm[2], nA2 = +cm[3], fnB = cm[4], nB1 = +cm[5], nB2 = +cm[6];
+
+    // FN_C: appears after the chain as FN_C(N5,N6,v3)
+    const after = body.slice(cm.index + cm[0].length);
+    const fcRe = new RegExp('([A-Za-z0-9_$]+)\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*' + v3 + '\\s*\\)');
+    const fcm = fcRe.exec(after);
+    if (!fcm) continue;
+    const fnC = fcm[1], nC1 = +fcm[2], nC2 = +fcm[3];
+
+    // Sanity: body must end with `return V1` (optionally followed by `}`).
+    if (!new RegExp('return\\s+' + v1 + '\\s*;?\\s*}\\s*$').test(body)) continue;
+
+    return { name, body, bodyStart, bodyEnd, urlClass, v1, v2, v3, fnA, fnB, fnC, nums: { nA1, nA2, nB1, nB2, nC1, nC2 } };
+  }
+  return null;
+}
+
+// Inject `;_yt_player.__NAME=NAME;` right after each named function's closing
+// brace so the (otherwise IIFE-local) transform fns become reachable on
+// _yt_player from outside the sandbox. Same approach as tools/crack_sig.js.
+function exposeFunctions(src, names) {
+  const injections = [];
+  for (const name of names) {
+    if (!name || !/^[A-Za-z0-9_$]+$/.test(name)) continue;
+    const findRe = new RegExp('\\b' + name.replace(/[$]/g, '\\$&') + '=function\\s*\\(');
+    const m = findRe.exec(src);
+    if (!m) continue;
+    const bodyStart = src.indexOf('{', m.index);
+    if (bodyStart < 0) continue;
+    let depth = 1, i = bodyStart + 1;
+    while (i < src.length && depth > 0) { if (src[i] === '{') depth++; else if (src[i] === '}') depth--; i++; }
+    injections.push({ insertAt: i, name });
+  }
+  injections.sort((a, b) => b.insertAt - a.insertAt);
+  let out = src;
+  for (const inj of injections) {
+    out = out.slice(0, inj.insertAt) + ';_yt_player.__' + inj.name + '=' + inj.name + ';' + out.slice(inj.insertAt);
+  }
+  return out;
+}
+
+// Evaluate (patched) base.js and return a decipher bundle:
+//   { transformFn, decipherSig, pipe }
+//   transformFn(fullUrl)  -> descrambled n (same as compileTransform's output)
+//   decipherSig(s)        -> URL-encoded deciphered signature
+//                            (s is the raw `s` value from signatureCipher)
+// Both run inside ONE sandbox (the patched base.js contains the n-transform
+// class unchanged, plus the exposed sig-pipeline fns), so base.js is loaded
+// and evaluated only once per hash.
+function compileDecipher(src) {
+  const pipe = findSigPipeline(src);
+  if (!pipe) throw new Error('signature pipeline function not found in base.js');
+  const exposeNames = [pipe.name, pipe.fnA, pipe.fnB, pipe.fnC];
+  const patched = exposeFunctions(src, exposeNames);
+
+  const sandbox = createBaseJsSandbox();
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(patched, ctx, { timeout: 60000, filename: 'base.js' });
+  const player = sandbox._yt_player;
+  if (!player) throw new Error('_yt_player not attached after eval');
+  for (const n of exposeNames) {
+    if (n && typeof player['__' + n] !== 'function') {
+      throw new Error('_yt_player.__' + n + ' was not exposed');
+    }
+  }
+  // The n-transform URL-wrapper class lives in the SAME patched source; find
+  // it on the original src (patching only APPENDS injection statements, so the
+  // discovery regex matches identically) and verify it survived the eval.
+  const nProp = findTransformProp(src);
+  if (!nProp || typeof player[nProp] !== 'function') {
+    throw new Error('n-transform class _yt_player.' + nProp + ' not found in decipher sandbox');
+  }
+  const WM = player[nProp];
+  const PROBE = 'ABCDEFGHIJKLMN0123456789abcdefghijklm';
+  const probeN = new WM('https://x.googlevideo.com/videoplayback?n=' + PROBE + '&x=1', true).get('n');
+  if (typeof probeN !== 'string' || probeN.length === 0) {
+    throw new Error('n-transform smoke test failed in decipher sandbox (got: ' + String(probeN) + ')');
+  }
+  const transformFn = function (fullUrl) { return new WM(fullUrl, true).get('n'); };
+  const decipherSig = function (s) {
+    // Pipeline proven by tools/crack_sig.js approach C: fnB -> fnA -> fnC.
+    const step1 = player['__' + pipe.fnB](pipe.nums.nB1, pipe.nums.nB2, s);
+    const step2 = player['__' + pipe.fnA](pipe.nums.nA1, pipe.nums.nA2, step1);
+    return player['__' + pipe.fnC](pipe.nums.nC1, pipe.nums.nC2, step2);
+  };
+  return { transformFn, decipherSig, pipe };
+}
+
 // ---- caches ----
 let jsUrlCache = { url: null, at: 0 };
 const JSURL_TTL = 30 * 60 * 1000; // 30 min: base.js hash rotates on the order of hours/days.
@@ -184,6 +334,14 @@ let transformCache = { hash: null, fn: null };
 let inflight = null; // de-dupe concurrent (re)loads
 let transformGen = 0; // monotonic; each load captures its generation
 let transformCacheGen = 0; // generation of the currently cached fn
+
+// base.js source is shared between the n-transform (compileTransform) and the
+// signature decipher (compileDecipher). Caching the raw source by hash means
+// we only FETCH the ~1.2MB file once per rotation, even though each consumer
+// evals it in its own sandbox (kept separate for fault isolation: a sig
+// pipeline discovery failure must never break the n-transform).
+let baseJsSourceCache = { hash: null, src: null, at: 0 };
+const BASEJS_SRC_TTL = 60 * 60 * 1000; // 1 hour
 
 function hashOfJsUrl(jsUrl) {
   const m = /\/player\/([^/]+)\//.exec(jsUrl);
@@ -200,14 +358,28 @@ async function resolveJsUrl(videoId) {
   return jsUrl;
 }
 
+// Resolve the current base.js URL for `videoId`, then return its source text
+// plus the hash. The source is cached by hash so the n-transform loader and
+// the sig-decipher loader share a single network fetch per rotation.
+async function fetchBaseJsSource(videoId) {
+  const jsUrl = await resolveJsUrl(videoId);
+  const hash = hashOfJsUrl(jsUrl);
+  const now = Date.now();
+  if (baseJsSourceCache.hash === hash && baseJsSourceCache.src && (now - baseJsSourceCache.at) < BASEJS_SRC_TTL) {
+    return { jsUrl, hash, src: baseJsSourceCache.src };
+  }
+  const src = await httpsGetText(jsUrl);
+  baseJsSourceCache = { hash, src, at: now };
+  return { jsUrl, hash, src };
+}
+
 // Returns the compiled transform fn, or null if unavailable (caller must
 // fall back to leaving URLs unchanged). Concurrency-safe: concurrent callers
 // for the same hash share one inflight load; a caller for a NEW hash never
 // receives a fn compiled for a stale hash.
 async function ensureTransform(videoId) {
   try {
-    const jsUrl = await resolveJsUrl(videoId);
-    const hash = hashOfJsUrl(jsUrl);
+    const { hash, src } = await fetchBaseJsSource(videoId);
     // Fast path: a fn for the current hash is already cached.
     if (transformCache.fn && transformCache.hash === hash) return transformCache.fn;
     // Reuse an in-flight load ONLY if it is for the same hash.
@@ -215,7 +387,6 @@ async function ensureTransform(videoId) {
 
     const myGen = ++transformGen;
     const promise = (async () => {
-      const src = await httpsGetText(jsUrl);
       const fn = compileTransform(src);
       // Publish only if no later load has already published. This prevents a
       // slow older load from overwriting a newer hash's cache entry, and lets
@@ -346,15 +517,160 @@ async function descrambleFormats(videoId, ...formatsGroups) {
   }
 }
 
+// ---- signature decipher cache ----
+// Keyed by base.js hash, mirroring transformCache. Concurrency-safe via
+// decipherInflight + a monotonic generation counter, so a newer rotation
+// always wins and a stale slow load never overwrites a fresher cache entry.
+let decipherCache = { hash: null, bundle: null };
+let decipherInflight = null;
+let decipherGen = 0;
+let decipherCacheGen = 0;
+
+// Returns the compiled decipher bundle { transformFn, decipherSig, pipe }, or
+// null if unavailable (caller must fall back to leaving URLs unchanged).
+async function ensureDecipher(videoId) {
+  try {
+    const { hash, src } = await fetchBaseJsSource(videoId);
+    if (decipherCache.bundle && decipherCache.hash === hash) return decipherCache.bundle;
+    if (decipherInflight && decipherInflight.hash === hash) return decipherInflight.promise;
+    const myGen = ++decipherGen;
+    const promise = (async () => {
+      const bundle = compileDecipher(src);
+      if (myGen >= decipherCacheGen) {
+        decipherCache = { hash, bundle };
+        decipherCacheGen = myGen;
+      }
+      return bundle;
+    })();
+    decipherInflight = { hash, promise };
+    try {
+      return await promise;
+    } finally {
+      if (decipherInflight && decipherInflight.promise === promise) decipherInflight = null;
+    }
+  } catch (e) {
+    if (process.env.DEBUG) console.error('[ndescramble] ensureDecipher failed:', e.message);
+    return null;
+  }
+}
+
+// Parse a signatureCipher string ("s=..&sp=..&url=..") into its parts.
+// Returns { s, sp, url } or null on any failure. NOTE: parts.url is already
+// correctly URL-encoded (URLSearchParams decoded the outer encoding once) —
+// callers MUST NOT decodeURIComponent it (over-decodes -> malformed URL).
+function parseSignatureCipher(sc) {
+  if (!sc || typeof sc !== 'string') return null;
+  try {
+    const parts = Object.fromEntries(new URLSearchParams(sc.replace(/&amp;/g, '&')));
+    if (!parts.s || !parts.url) return null;
+    return { s: parts.s, sp: parts.sp || 'sig', url: parts.url };
+  } catch (e) {
+    return null;
+  }
+}
+
+// Decipher a single format into a fetchable, throttle-bypassing URL.
+// - format.signatureCipher: parse s/sp/url, run the 3-stage pipeline, build
+//   the URL via RAW string concat (sig is already URL-encoded; do NOT use
+//   URLSearchParams — it double-encodes), then descramble n.
+// - format.url (direct): just descramble n in place.
+// Returns the new URL string, or null on any failure (never throws).
+function decipherFormatUrl(format, bundle) {
+  if (!format || !bundle) return null;
+  try {
+    if (format.signatureCipher) {
+      const parts = parseSignatureCipher(format.signatureCipher);
+      if (!parts) return null;
+      const sig = bundle.decipherSig(parts.s);
+      if (sig == null || sig === '') return null;
+      // RAW concat — sig is already URL-encoded (fnC calls encodeURIComponent).
+      const raw = parts.url + '&alr=yes&' + parts.sp + '=' + sig;
+      return descrambleUrl(raw, bundle.transformFn);
+    }
+    if (typeof format.url === 'string' && format.url) {
+      return descrambleUrl(format.url, bundle.transformFn);
+    }
+  } catch (e) {
+    if (process.env.DEBUG) console.error('[ndescramble] decipherFormatUrl failed:', e.message);
+  }
+  return null;
+}
+
+// Decipher every format's URL in-place (sets format.url). Never throws; on
+// any per-format failure the URL is left unchanged so callers can fall back
+// to whatever URL was already there (e.g. an IOS client URL with injected n).
+async function decipherFormats(videoId, formatsArray) {
+  if (!Array.isArray(formatsArray) || formatsArray.length === 0) return;
+  const bundle = await ensureDecipher(videoId);
+  if (!bundle) return; // graceful fallback: leave everything unchanged
+  for (const f of formatsArray) {
+    if (!f) continue;
+    try {
+      const newUrl = decipherFormatUrl(f, bundle);
+      if (newUrl) f.url = newUrl;
+    } catch (e) {
+      if (process.env.DEBUG) console.error('[ndescramble] decipherFormats item failed:', e.message);
+    }
+  }
+}
+
+// ---- watch-page formats cache ----
+// Fetches the watch page HTML, brace-matches ytInitialPlayerResponse, and
+// returns a snapshot of the raw formats (signatureCipher present, no .url).
+// TTL-cached per videoId so we never fetch the ~1.2MB page twice within 5 min.
+const watchPageCache = new Map(); // videoId -> { snapshot, at }
+const WATCHPAGE_TTL = 5 * 60 * 1000;
+
+async function getWatchPageFormats(videoId) {
+  if (!videoId) return null;
+  const now = Date.now();
+  const cached = watchPageCache.get(videoId);
+  if (cached && (now - cached.at) < WATCHPAGE_TTL) return cached.snapshot;
+  try {
+    const html = await httpsGetText('https://www.youtube.com/watch?v=' + encodeURIComponent(videoId));
+    const idx = html.indexOf('ytInitialPlayerResponse');
+    if (idx < 0) return null;
+    const start = html.indexOf('{', idx);
+    if (start < 0) return null;
+    let depth = 0, end = start;
+    for (let i = start; i < html.length; i++) {
+      if (html[i] === '{') depth++;
+      else if (html[i] === '}') { depth--; if (depth === 0) { end = i + 1; break; } }
+    }
+    const pr = JSON.parse(html.slice(start, end));
+    // Return shallow-copyped arrays so callers can read signatureCipher
+    // without mutating the cached snapshot.
+    const snapshot = {
+      videoId,
+      formats: (pr && pr.streamingData && pr.streamingData.formats || []).slice(),
+      adaptiveFormats: (pr && pr.streamingData && pr.streamingData.adaptiveFormats || []).slice(),
+      title: (pr && pr.videoDetails && pr.videoDetails.title) || '',
+      lengthSeconds: Number((pr && pr.videoDetails && pr.videoDetails.lengthSeconds) || 0)
+    };
+    watchPageCache.set(videoId, { snapshot, at: now });
+    return snapshot;
+  } catch (e) {
+    if (process.env.DEBUG) console.error('[ndescramble] getWatchPageFormats failed:', e.message);
+    return null;
+  }
+}
+
 module.exports = {
   descrambleFormats,
   descrambleUrl,
   injectNParam,
   resolveRawN,
   ensureTransform,
+  ensureDecipher,
+  decipherFormats,
+  decipherFormatUrl,
+  parseSignatureCipher,
+  getWatchPageFormats,
   extractJsUrl,
   compileTransform,
+  compileDecipher,
   findTransformProp,
+  findSigPipeline,
   hashOfJsUrl,
-  _state: () => ({ jsUrlCache, transformHash: transformCache.hash })
+  _state: () => ({ jsUrlCache, transformHash: transformCache.hash, decipherHash: decipherCache.hash })
 };
