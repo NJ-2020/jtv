@@ -21,18 +21,23 @@ const POT_URL = process.env.POT_URL || 'http://127.0.0.1:4416';
 const potCache = new Map();
 const POT_TTL = 10 * 60 * 1000; // 10 minutes
 
-let enabled = null; // null = unknown, true/false after first probe
+// Only cache SUCCESS (true). Failures are re-probed each call so bgutil
+// can come online after the server starts.
+let enabled = null;
+let enabledAt = 0;
 
 function isEnabled() {
-  if (enabled !== null) return Promise.resolve(enabled);
+  if (enabled === true && (Date.now() - enabledAt) < 60000) return Promise.resolve(true);
   return new Promise((resolve) => {
     const u = new URL(POT_URL);
     const req = http.request({ hostname: u.hostname, port: u.port, path: '/ping', method: 'GET', timeout: 3000 }, res => {
-      enabled = (res.statusCode === 200);
-      resolve(enabled);
+      const ok = (res.statusCode === 200);
+      if (ok) { enabled = true; enabledAt = Date.now(); }
+      else { enabled = null; }
+      resolve(ok);
     });
-    req.on('error', () => { enabled = false; resolve(false); });
-    req.on('timeout', () => { enabled = false; req.destroy(); resolve(false); });
+    req.on('error', () => { enabled = null; resolve(false); });
+    req.on('timeout', () => { enabled = null; req.destroy(); resolve(false); });
     req.end();
   });
 }

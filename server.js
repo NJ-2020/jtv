@@ -83,6 +83,9 @@ const PLAYER_CLIENTS = [
 
 // WEB client with PO token - bypasses the 23MB throttle by returning URLs
 // with a valid `pot` param. Requires bgutil-ytdlp-pot-provider running.
+// IMPORTANT: the player API does NOT inject pot into the URLs it returns.
+// We must append &pot=<sessionToken> to every googlevideo URL ourselves.
+// This session token (bound to visitorData) is what unthrottles streaming.
 async function playerWithPot(videoId) {
   const session = await pot.getSession();
   if (!session) return null;
@@ -94,9 +97,21 @@ async function playerWithPot(videoId) {
       playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } },
       contentCheckOk: true, racyCheckOk: true
     }, { 'User-Agent': UA_WEB, 'Origin': 'https://www.youtube.com', 'Referer': 'https://www.youtube.com/' });
-    if (isUsable(r)) return r;
+    if (isUsable(r)) { r.__pot = session.poToken; return r; }
   } catch (e) {}
   return null;
+}
+
+// Append the session PO token to a googlevideo URL so the CDN does not
+// throttle it. Idempotent: skips URLs that already carry pot.
+function appendPot(url, token) {
+  if (!url || !token) return url;
+  try {
+    const u = new URL(url);
+    if (u.searchParams.has('pot')) return url;
+    u.searchParams.set('pot', token);
+    return u.toString();
+  } catch (e) { return url; }
 }
 
 function getVisitorData(client) {
@@ -120,7 +135,7 @@ async function player(videoId) {
   const potR = await playerWithPot(videoId);
   if (potR) { tried.push({ client: 'WEB_POT', status: potR?.playabilityStatus?.status, usable: true }); return { r: potR, tried }; }
   tried.push({ client: 'WEB_POT', status: 'SKIP', usable: false });
-  // Fall back to IOS/ANDROID (throttled after ~23MB)
+  // Fall back to IOS/ANDROID (throttled after ~23MB without a valid pot)
   for (const entry of PLAYER_CLIENTS) {
     const note = { client: entry.name, status: null, usable: false };
     try {
@@ -139,7 +154,20 @@ async function player(videoId) {
       note.status = st || 'MISSING';
       note.usable = isUsable(r);
       tried.push(note);
-      if (note.usable) return { r, tried };
+      if (note.usable) {
+        // Best-effort: tag the pot token onto the IOS/ANDROID response so
+        // parsePlayer can append it to URLs. On IOS/ANDROID the pot usually
+        // has no effect (the token is validated against the WEB session), but
+        // it costs nothing and helps on some setups.
+        const session = await pot.getSession();
+        if (session && session.poToken) {
+          r.__pot = session.poToken;
+          if (process.env.DEBUG) console.error('POT attached to', entry.name, 'response');
+        } else {
+          if (process.env.DEBUG) console.error('POT session unavailable for', entry.name);
+        }
+        return { r, tried };
+      }
     } catch (e) {
       note.error = e.message;
       tried.push(note);
@@ -221,6 +249,16 @@ async function parsePlayer(r) {
     } catch (e) {
       if (process.env.DEBUG) console.error('parsePlayer decipher upgrade failed:', e.message);
     }
+  }
+  // Apply the session PO token to every googlevideo URL. The player API does
+  // NOT inject pot into the URLs it returns, so we must append &pot=<token>
+  // ourselves. This is what unthrottles streaming past the ~23MB cap.
+  // r.__pot is set by playerWithPot when the WEB+POT path succeeded.
+  const poToken = r && r.__pot;
+  if (process.env.DEBUG) console.error('parsePlayer poToken:', poToken ? poToken.slice(0, 20) : 'NONE');
+  if (poToken) {
+    for (const v of videos) v.url = appendPot(v.url, poToken);
+    for (const a of audios) a.url = appendPot(a.url, poToken);
   }
   return { title: r?.videoDetails?.title || '', duration: Number(r?.videoDetails?.lengthSeconds || 0), videos, audios };
 }
